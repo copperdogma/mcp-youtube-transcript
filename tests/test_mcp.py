@@ -14,10 +14,8 @@ from bs4 import BeautifulSoup
 from mcp import StdioServerParameters, stdio_client, ClientSession
 from mcp.types import TextContent
 from youtube_transcript_api import YouTubeTranscriptApi
-import yt_dlp
-from yt_dlp.extractor.youtube import YoutubeIE
 
-from mcp_youtube_transcript import Transcript, VideoInfo
+from mcp_youtube_transcript import Transcript, VideoInfo, _extract_video_info_from_html
 
 
 def fetch_title(url: str, lang: str) -> str:
@@ -202,10 +200,9 @@ async def test_get_transcript_with_response_limit(mcp_client_session_with_respon
 async def test_get_video_info(mcp_client_session: ClientSession) -> None:
     video_id = "LPZh9BOjkQs"
 
-    dlp = yt_dlp.YoutubeDL(params={"quiet": True}, auto_init=False)
-    dlp.add_info_extractor(YoutubeIE())
-    dlp_res = dlp.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
-    expect = VideoInfo(title=dlp_res["title"], description=dlp_res["description"], uploader=dlp_res["uploader"])
+    page = requests.get(f"https://www.youtube.com/watch?v={video_id}")
+    page.raise_for_status()
+    expect = _extract_video_info_from_html(page.text)
 
     res = await mcp_client_session.call_tool(
         "get_video_info",

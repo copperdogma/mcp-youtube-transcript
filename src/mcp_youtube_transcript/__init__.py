@@ -9,6 +9,8 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from itertools import islice
+import json
+import re
 from typing import AsyncIterator, Tuple
 from typing import Final
 from urllib.parse import urlparse, parse_qs
@@ -56,6 +58,96 @@ class VideoInfo(BaseModel):
     uploader: str = Field(description="Uploader of the video")
 
 
+def _extract_video_id(video_url: str) -> str:
+    parsed_url = urlparse(video_url)
+    if parsed_url.hostname == "youtu.be":
+        video_id = parsed_url.path.lstrip("/")
+    else:
+        q = parse_qs(parsed_url.query).get("v")
+        if q is None:
+            raise ValueError(f"couldn't find a video ID from the provided URL: {video_url}.")
+        video_id = q[0]
+    return video_id
+
+
+def _find_video_object(soup: BeautifulSoup) -> dict | None:
+    for script in soup.select('script[type="application/ld+json"]'):
+        raw = script.string or script.get_text(strip=True)
+        if not raw:
+            continue
+
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+
+        queue = payload if isinstance(payload, list) else [payload]
+        while queue:
+            item = queue.pop(0)
+            if not isinstance(item, dict):
+                continue
+            if item.get("@type") == "VideoObject":
+                return item
+            for value in item.values():
+                if isinstance(value, list):
+                    queue.extend(v for v in value if isinstance(v, dict))
+                elif isinstance(value, dict):
+                    queue.append(value)
+
+    return None
+
+
+def _clean_meta_content(value: str | None) -> str:
+    if not value:
+        return ""
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _extract_video_info_from_html(html: str) -> VideoInfo:
+    soup = BeautifulSoup(html, "html.parser")
+    video_object = _find_video_object(soup)
+
+    if video_object is not None:
+        author = video_object.get("author")
+        if isinstance(author, dict):
+            uploader = author.get("name", "")
+        elif isinstance(author, list):
+            uploader = next(
+                (item.get("name", "") for item in author if isinstance(item, dict) and item.get("name")),
+                "",
+            )
+        else:
+            uploader = str(author or "")
+
+        title = _clean_meta_content(video_object.get("name"))
+        description = _clean_meta_content(video_object.get("description"))
+        uploader = _clean_meta_content(uploader)
+
+        if title and description and uploader:
+            return VideoInfo(title=title, description=description, uploader=uploader)
+
+    title = _clean_meta_content(
+        (soup.select_one('meta[property="og:title"]') or {}).get("content")
+        if soup.select_one('meta[property="og:title"]')
+        else None
+    )
+    description = _clean_meta_content(
+        (soup.select_one('meta[property="og:description"]') or {}).get("content")
+        if soup.select_one('meta[property="og:description"]')
+        else None
+    )
+    uploader = _clean_meta_content(
+        (soup.select_one('span[itemprop="author"] link[itemprop="name"]') or {}).get("content")
+        if soup.select_one('span[itemprop="author"] link[itemprop="name"]')
+        else None
+    )
+
+    if title and description and uploader:
+        return VideoInfo(title=title, description=description, uploader=uploader)
+
+    raise ValueError("couldn't extract video metadata from the YouTube watch page.")
+
+
 @lru_cache
 def _get_transcript(ctx: AppContext, video_id: str, lang: str) -> Tuple[str, list[str]]:
     if lang == "en":
@@ -76,8 +168,13 @@ def _get_transcript(ctx: AppContext, video_id: str, lang: str) -> Tuple[str, lis
 
 @lru_cache
 def _get_video_info(ctx: AppContext, video_url: str) -> VideoInfo:
-    res = ctx.dlp.extract_info(video_url, download=False)
-    return VideoInfo(title=res["title"], description=res["description"], uploader=res["uploader"])
+    video_id = _extract_video_id(video_url)
+    page = ctx.http_client.get(
+        f"https://www.youtube.com/watch?v={video_id}",
+        headers={"Accept-Language": "en"},
+    )
+    page.raise_for_status()
+    return _extract_video_info_from_html(page.text)
 
 
 def server(
@@ -105,14 +202,7 @@ def server(
         next_cursor: str | None = Field(description="Cursor to retrieve the next page of the transcript", default=None),
     ) -> Transcript:
         """Retrieves the transcript of a YouTube video."""
-        parsed_url = urlparse(url)
-        if parsed_url.hostname == "youtu.be":
-            video_id = parsed_url.path.lstrip("/")
-        else:
-            q = parse_qs(parsed_url.query).get("v")
-            if q is None:
-                raise ValueError(f"couldn't find a video ID from the provided URL: {url}.")
-            video_id = q[0]
+        video_id = _extract_video_id(url)
 
         title, transcripts = _get_transcript(ctx.request_context.lifespan_context, video_id, lang)
 
